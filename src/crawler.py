@@ -22,6 +22,10 @@ IMAGE_EXTENSIONS = {'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'avif', '
 # Parallel HEAD checks for images and (uncrawled) external links
 HEAD_CHECK_WORKERS = 5
 
+# Our guard, on top of every setting: the least number of seconds between two
+# requests to one host, and no HEAD to the site being crawled. 0 turns it off.
+MIN_GAP = float(os.getenv('LIBRECRAWL_MIN_GAP', '1.2'))
+
 
 class _CrawlSession(requests.Session):
     """requests.Session that treats an unfollowable Location as the end of
@@ -37,6 +41,29 @@ class _CrawlSession(requests.Session):
 
     _UNFOLLOWABLE = (ValueError, requests.exceptions.InvalidURL,
                      requests.exceptions.InvalidSchema, requests.exceptions.MissingSchema)
+
+    crawled_host = None
+
+    def __init__(self):
+        super().__init__()
+        self._turns = {}
+        self._turns_guard = threading.Lock()
+
+    def send(self, request, **kwargs):
+        """Every request passes here, each redirect hop included."""
+        if MIN_GAP > 0:
+            host = urlparse(request.url).netloc.lower()
+            if request.method == 'HEAD' and host == self.crawled_host:
+                raise requests.exceptions.RequestException('HEAD is not sent to the crawled site')
+            self._wait_turn(host)
+        return super().send(request, **kwargs)
+
+    def _wait_turn(self, host):
+        with self._turns_guard:
+            now = time.monotonic()
+            turn = max(now, self._turns.get(host, 0))
+            self._turns[host] = turn + MIN_GAP
+        time.sleep(turn - now)
 
     def resolve_redirects(self, resp, req, *args, **kwargs):
         generator = super().resolve_redirects(resp, req, *args, **kwargs)
@@ -457,6 +484,7 @@ class WebCrawler:
             parsed = urlparse(url)
             self.base_url = f"{parsed.scheme}://{parsed.netloc}"
             self.base_domain = parsed.netloc
+            self.session.crawled_host = (self.base_domain or '').lower()
             self.start_url = normalize_url(url)
 
             # Create database crawl record if session_id provided
@@ -734,6 +762,7 @@ class WebCrawler:
             self.crawl_id = crawl_id
             self.base_url = crawl_data['base_url']
             self.base_domain = crawl_data['base_domain']
+            self.session.crawled_host = (self.base_domain or '').lower()
             self.start_url = normalize_url(self.base_url)
             # Preserve demo keys across config restore
             demo_mode = self.config.get('demo_mode', False)
@@ -888,6 +917,7 @@ class WebCrawler:
         self.crawl_id = crawl.get('id')
         self.base_url = crawl['base_url']
         self.base_domain = crawl['base_domain']
+        self.session.crawled_host = (self.base_domain or '').lower()
 
         # A freshly created instance has no components yet (they normally
         # initialize on start_crawl) — without them, loaded links/issues
@@ -1087,6 +1117,10 @@ class WebCrawler:
         """Update crawler configuration"""
         self.config.update(new_config)
 
+        # A browser loads scripts, styles and images on its own, outside the gap
+        if MIN_GAP > 0:
+            self.config['enable_javascript'] = False
+
         # Update session headers
         self.session.headers.update({
             'User-Agent': self.config['user_agent'],
@@ -1273,7 +1307,7 @@ class WebCrawler:
 
         try:
             # Check file size if configured
-            if self.config.get('max_file_size', 0) > 0:
+            if self.config.get('max_file_size', 0) > 0 and MIN_GAP <= 0:
                 try:
                     head_response = self.session.head(
                         url,
@@ -1892,6 +1926,9 @@ class WebCrawler:
         to_check = []
         for link in links:
             url = link['target_url']
+            # Own images stay unchecked: a skipped HEAD must not read as broken
+            if MIN_GAP > 0 and urlparse(url).netloc.lower() == self.session.crawled_host:
+                continue
             cached = self._head_status_cache.get(url)
             if cached is not None:
                 if link.get('target_status') != cached:

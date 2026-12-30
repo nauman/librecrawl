@@ -1,3 +1,8 @@
+> **Private copy for InventList's own site checks.** Upstream: https://github.com/PhialsBasement/LibreCrawl (MIT, licence kept).
+> Ours adds: at least `LIBRECRAWL_MIN_GAP` seconds (default 1.2) between any two requests to one host, redirects and
+> sitemaps included, whatever the settings say; no HEAD to the crawled site; no browser mode while the gap is on; and
+> `POST /api/crawls/<id>/stop`, which works without a session cookie. Test: `python tests/gentle_tests.py`.
+
 # LibreCrawl
 
 A web-based multi-tenant crawler for SEO analysis and website auditing.

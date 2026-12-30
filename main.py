@@ -1040,6 +1040,22 @@ def stop_crawl():
     success, message = crawler.stop_crawl()
     return jsonify({'success': success, 'message': message})
 
+@app.route('/api/crawls/<int:crawl_id>/stop', methods=['POST'])
+@login_required
+def stop_crawl_by_id(crawl_id):
+    """Stop a running crawl from any session, for callers that keep no cookies."""
+    from src.crawl_db import get_crawl_by_id
+    if not _can_access_crawl(get_crawl_by_id(crawl_id)):
+        return jsonify({'success': False, 'error': 'Crawl not found'}), 404
+
+    with instances_lock:
+        running = [i['crawler'] for i in crawler_instances.values() if i['crawler'].crawl_id == crawl_id]
+    if not running:
+        return jsonify({'success': False, 'error': 'Crawl is not running'}), 409
+
+    success, message = running[0].stop_crawl()
+    return jsonify({'success': success, 'message': message})
+
 @app.route('/api/crawl_status')
 @login_required
 def crawl_status():
