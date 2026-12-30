@@ -1,0 +1,123 @@
+--- a/main.py
++++ b/main.py
+@@ -1038,6 +1038,22 @@
+ def stop_crawl():
+     crawler = get_or_create_crawler()
+     success, message = crawler.stop_crawl()
++    return jsonify({'success': success, 'message': message})
++
++@app.route('/api/crawls/<int:crawl_id>/stop', methods=['POST'])
++@login_required
++def stop_crawl_by_id(crawl_id):
++    """Stop a running crawl from any session, for callers that keep no cookies."""
++    from src.crawl_db import get_crawl_by_id
++    if not _can_access_crawl(get_crawl_by_id(crawl_id)):
++        return jsonify({'success': False, 'error': 'Crawl not found'}), 404
++
++    with instances_lock:
++        running = [i['crawler'] for i in crawler_instances.values() if i['crawler'].crawl_id == crawl_id]
++    if not running:
++        return jsonify({'success': False, 'error': 'Crawl is not running'}), 409
++
++    success, message = running[0].stop_crawl()
+     return jsonify({'success': success, 'message': message})
+ 
+ @app.route('/api/crawl_status')
+--- a/src/crawler.py
++++ b/src/crawler.py
+@@ -22,7 +22,11 @@
+ # Parallel HEAD checks for images and (uncrawled) external links
+ HEAD_CHECK_WORKERS = 5
+ 
++# Our guard, on top of every setting: the least number of seconds between two
++# requests to one host, and no HEAD to the site being crawled. 0 turns it off.
++MIN_GAP = float(os.getenv('LIBRECRAWL_MIN_GAP', '1.2'))
+ 
++
+ class _CrawlSession(requests.Session):
+     """requests.Session that treats an unfollowable Location as the end of
+     the redirect chain.
+@@ -38,6 +42,29 @@
+     _UNFOLLOWABLE = (ValueError, requests.exceptions.InvalidURL,
+                      requests.exceptions.InvalidSchema, requests.exceptions.MissingSchema)
+ 
++    crawled_host = None
++
++    def __init__(self):
++        super().__init__()
++        self._turns = {}
++        self._turns_guard = threading.Lock()
++
++    def send(self, request, **kwargs):
++        """Every request passes here, each redirect hop included."""
++        if MIN_GAP > 0:
++            host = urlparse(request.url).netloc.lower()
++            if request.method == 'HEAD' and host == self.crawled_host:
++                raise requests.exceptions.RequestException('HEAD is not sent to the crawled site')
++            self._wait_turn(host)
++        return super().send(request, **kwargs)
++
++    def _wait_turn(self, host):
++        with self._turns_guard:
++            now = time.monotonic()
++            turn = max(now, self._turns.get(host, 0))
++            self._turns[host] = turn + MIN_GAP
++        time.sleep(turn - now)
++
+     def resolve_redirects(self, resp, req, *args, **kwargs):
+         generator = super().resolve_redirects(resp, req, *args, **kwargs)
+         while True:
+@@ -457,6 +484,7 @@
+             parsed = urlparse(url)
+             self.base_url = f"{parsed.scheme}://{parsed.netloc}"
+             self.base_domain = parsed.netloc
++            self.session.crawled_host = (self.base_domain or '').lower()
+             self.start_url = normalize_url(url)
+ 
+             # Create database crawl record if session_id provided
+@@ -734,6 +762,7 @@
+             self.crawl_id = crawl_id
+             self.base_url = crawl_data['base_url']
+             self.base_domain = crawl_data['base_domain']
++            self.session.crawled_host = (self.base_domain or '').lower()
+             self.start_url = normalize_url(self.base_url)
+             # Preserve demo keys across config restore
+             demo_mode = self.config.get('demo_mode', False)
+@@ -888,6 +917,7 @@
+         self.crawl_id = crawl.get('id')
+         self.base_url = crawl['base_url']
+         self.base_domain = crawl['base_domain']
++        self.session.crawled_host = (self.base_domain or '').lower()
+ 
+         # A freshly created instance has no components yet (they normally
+         # initialize on start_crawl) — without them, loaded links/issues
+@@ -1087,6 +1117,10 @@
+         """Update crawler configuration"""
+         self.config.update(new_config)
+ 
++        # A browser loads scripts, styles and images on its own, outside the gap
++        if MIN_GAP > 0:
++            self.config['enable_javascript'] = False
++
+         # Update session headers
+         self.session.headers.update({
+             'User-Agent': self.config['user_agent'],
+@@ -1273,7 +1307,7 @@
+ 
+         try:
+             # Check file size if configured
+-            if self.config.get('max_file_size', 0) > 0:
++            if self.config.get('max_file_size', 0) > 0 and MIN_GAP <= 0:
+                 try:
+                     head_response = self.session.head(
+                         url,
+@@ -1892,6 +1926,9 @@
+         to_check = []
+         for link in links:
+             url = link['target_url']
++            # Own images stay unchecked: a skipped HEAD must not read as broken
++            if MIN_GAP > 0 and urlparse(url).netloc.lower() == self.session.crawled_host:
++                continue
+             cached = self._head_status_cache.get(url)
+             if cached is not None:
+                 if link.get('target_status') != cached:

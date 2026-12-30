@@ -1,70 +1,26 @@
-# Use Python 3.11 slim image as base
+# Takes the newest LibreCrawl, applies our patch, and proves the result is slow
+# enough. If the patch no longer fits or the check fails, the build stops and
+# the version already running stays up.
 FROM python:3.11-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git patch && rm -rf /var/lib/apt/lists/*
 
-# Set working directory
+ARG UPSTREAM=PhialsBasement/LibreCrawl
+ARG BRANCH=main
+# Changes when LibreCrawl changes, so Docker does not reuse an old download.
+ADD https://api.github.com/repos/${UPSTREAM}/commits/${BRANCH} /tmp/newest.json
+RUN git clone -q --depth 1 --branch ${BRANCH} https://github.com/${UPSTREAM}.git /app \
+    && git -C /app rev-parse HEAD | tee /app/UPSTREAM_COMMIT && rm -rf /app/.git
 WORKDIR /app
-
-# Install system dependencies required for Playwright and Chrome
-RUN apt-get update && apt-get install -y \
-    wget \
-    gnupg \
-    ca-certificates \
-    fonts-liberation \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libatspi2.0-0 \
-    libcups2 \
-    libdbus-1-3 \
-    libdrm2 \
-    libgbm1 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libwayland-client0 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxkbcommon0 \
-    libxrandr2 \
-    xdg-utils \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements first for better layer caching
-COPY requirements.txt .
-
-# Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright system dependencies for all browsers (requires root)
-RUN playwright install-deps
+COPY gentle.patch /tmp/gentle.patch
+COPY gentle_tests.py tests/gentle_tests.py
+RUN sed -i 's/\r$//' main.py src/crawler.py && patch -p1 --fuzz=0 < /tmp/gentle.patch
 
-# Create a non-root user to run the application
-RUN groupadd -r librecrawl && useradd -r -g librecrawl -u 1000 librecrawl \
-    && mkdir -p /home/librecrawl && chown -R librecrawl:librecrawl /home/librecrawl
-
-# Copy application code
-COPY --chown=librecrawl:librecrawl . .
-
-# Create directory for user database if it doesn't exist
-RUN mkdir -p /app/data && chown -R librecrawl:librecrawl /app/data
-
-# Change ownership of the entire app directory
-RUN chown -R librecrawl:librecrawl /app
-
-# Switch to non-root user
+RUN useradd -r -u 1000 -m librecrawl && mkdir -p data && chown -R librecrawl:librecrawl /app
 USER librecrawl
+RUN python tests/gentle_tests.py
 
-# Install all Playwright browsers as non-root user (installs to /home/librecrawl/.cache/ms-playwright)
-RUN playwright install
-
-# Expose Flask port
 EXPOSE 5000
-
-# Set environment variables
-ENV FLASK_APP=main.py
-ENV PYTHONUNBUFFERED=1
-
-# Run the application
-# The command is handled by docker-compose.yml
+ENV FLASK_APP=main.py PYTHONUNBUFFERED=1
 CMD ["python", "main.py"]
